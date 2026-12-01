@@ -19,7 +19,7 @@
     "test:e2e": "playwright test"
   },
   "devDependencies": {
-    "@extport/wxt": "^0.0.9",
+    "@extport/wxt": "^0.0.15",
     "@hono/node-server": "^2.1.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/chrome": "^0.2.5",
@@ -40,7 +40,7 @@
     "wxt": "^0.21.3"
   },
   "dependencies": {
-    "@extport/sdk": "^0.0.9",
+    "@extport/sdk": "^0.0.12",
     "@playwright/test": "^1.62.1",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",

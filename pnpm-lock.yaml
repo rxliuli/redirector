@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@extport/sdk':
-        specifier: ^0.0.9
-        version: 0.0.9(react@19.2.8)
+        specifier: ^0.0.12
+        version: 0.0.12(react@19.2.8)
       '@playwright/test':
         specifier: ^1.62.1
         version: 1.62.1
@@ -52,8 +52,8 @@ importers:
         version: 10.1.0
     devDependencies:
       '@extport/wxt':
-        specifier: ^0.0.9
-        version: 0.0.9(@extport/sdk@0.0.9(react@19.2.8))(wxt@0.21.3(esbuild@0.27.7)(rolldown@1.2.2)(rollup@4.53.3)(typescript@7.0.2)(vite@8.2.0(@types/node@24.10.1)(esbuild@0.27.7)(jiti@2.7.0)))
+        specifier: ^0.0.15
+        version: 0.0.15(@extport/sdk@0.0.12(react@19.2.8))(wxt@0.21.3(esbuild@0.27.7)(rolldown@1.2.2)(rollup@4.53.3)(typescript@7.0.2)(vite@8.2.0(@types/node@24.10.1)(esbuild@0.27.7)(jiti@2.7.0)))
       '@hono/node-server':
         specifier: ^2.1.0
         version: 2.1.0(hono@4.13.0)
@@ -303,16 +303,16 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@extport/sdk@0.0.9':
-    resolution: {integrity: sha512-mniP2vPVAa4aabguH5HmEcboH8y9fQ43YD20pCFKbnOP1KfLqnNd1kq8mg88X2EnSc4KJKZERVSOE5UDM01p7Q==}
+  '@extport/sdk@0.0.12':
+    resolution: {integrity: sha512-hNx+1UHzzH6mo570iadPoKzHheNSXecRZ7SZFxjYGTVLYn2hlxbNCpHVIbFqCEpI2vVPnA6tKxAk3l+zglU7Ng==}
     peerDependencies:
       react: '>=18'
     peerDependenciesMeta:
       react:
         optional: true
 
-  '@extport/wxt@0.0.9':
-    resolution: {integrity: sha512-Ce6Iz+itjeZ64D2UgVbdqtBEHaQtE3ENTDh8xnTDcYj3JNHIH+uY1YiSowfmJZIw2tCi713ESMeKyOCK5EvYSA==}
+  '@extport/wxt@0.0.15':
+    resolution: {integrity: sha512-0A9fQhGjwbxU1BnRI4v6+zrKGe+J+cZEoDMSmktWz/zDNKOYFDnJeTPsO/UdefdgzFhlPGMjaG++gmx+XCREDA==}
     engines: {node: '>=18'}
     peerDependencies:
       '@extport/sdk': '>=0.0.5'
@@ -2682,17 +2682,17 @@ snapshots:
   '@esbuild/win32-x64@0.27.7':
     optional: true
 
-  '@extport/sdk@0.0.9(react@19.2.8)':
+  '@extport/sdk@0.0.12(react@19.2.8)':
     dependencies:
       idb-keyval: 6.3.0
     optionalDependencies:
       react: 19.2.8
 
-  '@extport/wxt@0.0.9(@extport/sdk@0.0.9(react@19.2.8))(wxt@0.21.3(esbuild@0.27.7)(rolldown@1.2.2)(rollup@4.53.3)(typescript@7.0.2)(vite@8.2.0(@types/node@24.10.1)(esbuild@0.27.7)(jiti@2.7.0)))':
+  '@extport/wxt@0.0.15(@extport/sdk@0.0.12(react@19.2.8))(wxt@0.21.3(esbuild@0.27.7)(rolldown@1.2.2)(rollup@4.53.3)(typescript@7.0.2)(vite@8.2.0(@types/node@24.10.1)(esbuild@0.27.7)(jiti@2.7.0)))':
     dependencies:
       wxt: 0.21.3(esbuild@0.27.7)(rolldown@1.2.2)(rollup@4.53.3)(typescript@7.0.2)(vite@8.2.0(@types/node@24.10.1)(esbuild@0.27.7)(jiti@2.7.0))
     optionalDependencies:
-      '@extport/sdk': 0.0.9(react@19.2.8)
+      '@extport/sdk': 0.0.12(react@19.2.8)
 
   '@floating-ui/core@1.8.0':
     dependencies:
