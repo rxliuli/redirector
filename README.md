@@ -98,6 +98,12 @@ The `{{}}` syntax supports chaining transformations on captured values:
 
 **Note:** The plain `$1` syntax does not support pipelines. Use `{{$1}}` when you need transformations.
 
+## Enterprise & IT Fleet Deployment
+
+Deploying Redirector across managed Chrome or Microsoft Edge workstations? We are building **Redirector Enterprise** with centralized read-only rules via Windows GPO, Microsoft Intune, and Jamf (`storage.managed`) plus a zero-telemetry build option.
+
+See [Redirector Enterprise](https://store.rxliuli.com/extensions/redirector/enterprise) for public store Extension IDs, the proposed managed policy schema, and early-access requests (or email [rxliuli@gmail.com](mailto:rxliuli@gmail.com)).
+
 ## Privacy
 
 Redirection rules are matched entirely on your device — no URL or page content is ever transmitted by that feature. Redirector does send one anonymous daily usage ping (install count and version only, no browsing data). See [PRIVACY.md](./PRIVACY.md) for the full policy.
