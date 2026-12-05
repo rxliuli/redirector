@@ -102,7 +102,7 @@ The `{{}}` syntax supports chaining transformations on captured values:
 
 Deploying Redirector across managed Chrome or Microsoft Edge workstations? We are building **Redirector Enterprise** with centralized read-only rules via Windows GPO, Microsoft Intune, and Jamf (`storage.managed`) plus a zero-telemetry build option.
 
-See [Redirector Enterprise](https://store.rxliuli.com/extensions/redirector/enterprise) for public store Extension IDs, the proposed managed policy schema, and early-access requests (or email [rxliuli@gmail.com](mailto:rxliuli@gmail.com)).
+See [Redirector Enterprise](https://store.rxliuli.com/extensions/redirector/enterprise) for public store Extension IDs, the proposed managed policy schema, and early-access requests (or email [i@rxliuli.com](mailto:i@rxliuli.com)).
 
 ## Privacy
 
