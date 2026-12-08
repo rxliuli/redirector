@@ -52,7 +52,7 @@ describe("ReviewPrompt", () => {
 		expect(stored["extport-review-state"]).toEqual({ status: "reviewed" });
 	});
 
-	it("snoozes on Later click and persists snoozeCount", async () => {
+	it("snoozes on first close click and persists snoozeCount", async () => {
 		await browser.storage.local.set({
 			"extport-review-usage": {
 				installedAt: Date.now() - SEVEN_DAYS_MS - 1000,
@@ -62,7 +62,10 @@ describe("ReviewPrompt", () => {
 		});
 
 		const screen = await render(<ReviewPrompt />);
-		await screen.getByRole("button", { name: "Later" }).click();
+		await expect
+			.element(screen.getByRole("button", { name: "Later" }))
+			.not.toBeInTheDocument();
+		await screen.getByRole("button", { name: "Close review prompt" }).click();
 
 		await expect
 			.element(screen.getByRole("region", { name: "Review Redirector" }))
@@ -75,7 +78,7 @@ describe("ReviewPrompt", () => {
 		});
 	});
 
-	it("permanently dismisses when clicking the close button", async () => {
+	it("permanently dismisses on second close click after snooze expires", async () => {
 		await browser.storage.local.set({
 			"extport-review-usage": {
 				installedAt: Date.now() - SEVEN_DAYS_MS - 1000,
@@ -83,15 +86,25 @@ describe("ReviewPrompt", () => {
 				activeDays: [],
 			},
 		});
+		await browser.storage.sync.set({
+			"extport-review-state": {
+				status: "snoozed",
+				snoozedUntil: Date.now() - 1000,
+				snoozeCount: 1,
+			},
+		});
 
 		const screen = await render(<ReviewPrompt />);
-		await screen.getByRole("button", { name: "Dismiss review prompt" }).click();
+		await screen.getByRole("button", { name: "Close review prompt" }).click();
 
 		await expect
 			.element(screen.getByRole("region", { name: "Review Redirector" }))
 			.not.toBeInTheDocument();
 
 		const stored = await browser.storage.sync.get("extport-review-state");
-		expect(stored["extport-review-state"]).toEqual({ status: "dismissed" });
+		expect(stored["extport-review-state"]).toEqual({
+			status: "dismissed",
+			snoozeCount: 2,
+		});
 	});
 });
