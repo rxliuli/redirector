@@ -1,20 +1,16 @@
 import { fakeBrowser } from "@webext-core/fake-browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
-import {
-	resetReviewThresholdCache,
-	REVIEW_MIN_AGE_MS,
-	REVIEW_MIN_REDIRECTS,
-	REVIEW_STATE_KEY,
-	REVIEW_USAGE_KEY,
-} from "$lib/review";
+import { reviewPrompt } from "$lib/review";
 import ReviewPrompt from "./ReviewPrompt";
+
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
 describe("ReviewPrompt", () => {
 	beforeEach(() => {
 		Reflect.set(globalThis, "browser", fakeBrowser);
 		fakeBrowser.reset();
-		resetReviewThresholdCache();
+		reviewPrompt.resetSessionCache();
 	});
 
 	afterEach(() => {
@@ -29,11 +25,11 @@ describe("ReviewPrompt", () => {
 			.not.toBeInTheDocument();
 	});
 
-	it("renders when eligible and hides + persists reviewed state on click", async () => {
+	it("renders when eligible (including legacy redirectCount data) and persists reviewed state", async () => {
 		await browser.storage.local.set({
-			[REVIEW_USAGE_KEY]: {
-				installedAt: Date.now() - REVIEW_MIN_AGE_MS - 1000,
-				redirectCount: REVIEW_MIN_REDIRECTS,
+			"review-usage": {
+				installedAt: Date.now() - SEVEN_DAYS_MS - 1000,
+				redirectCount: 15,
 			},
 		});
 
@@ -52,15 +48,16 @@ describe("ReviewPrompt", () => {
 		await rateLink.click();
 
 		await expect.element(region).not.toBeInTheDocument();
-		const stored = await browser.storage.sync.get(REVIEW_STATE_KEY);
-		expect(stored[REVIEW_STATE_KEY]).toEqual({ status: "reviewed" });
+		const stored = await browser.storage.sync.get("extport-review-state");
+		expect(stored["extport-review-state"]).toEqual({ status: "reviewed" });
 	});
 
-	it("snoozes on Later click and hides Later after max snoozes", async () => {
+	it("snoozes on Later click and persists snoozeCount", async () => {
 		await browser.storage.local.set({
-			[REVIEW_USAGE_KEY]: {
-				installedAt: Date.now() - REVIEW_MIN_AGE_MS - 1000,
-				redirectCount: REVIEW_MIN_REDIRECTS,
+			"extport-review-usage": {
+				installedAt: Date.now() - SEVEN_DAYS_MS - 1000,
+				actions: 15,
+				activeDays: [],
 			},
 		});
 
@@ -71,8 +68,8 @@ describe("ReviewPrompt", () => {
 			.element(screen.getByRole("region", { name: "Review Redirector" }))
 			.not.toBeInTheDocument();
 
-		const stored = await browser.storage.sync.get(REVIEW_STATE_KEY);
-		expect(stored[REVIEW_STATE_KEY]).toMatchObject({
+		const stored = await browser.storage.sync.get("extport-review-state");
+		expect(stored["extport-review-state"]).toMatchObject({
 			status: "snoozed",
 			snoozeCount: 1,
 		});
@@ -80,9 +77,10 @@ describe("ReviewPrompt", () => {
 
 	it("permanently dismisses when clicking the close button", async () => {
 		await browser.storage.local.set({
-			[REVIEW_USAGE_KEY]: {
-				installedAt: Date.now() - REVIEW_MIN_AGE_MS - 1000,
-				redirectCount: REVIEW_MIN_REDIRECTS,
+			"extport-review-usage": {
+				installedAt: Date.now() - SEVEN_DAYS_MS - 1000,
+				actions: 15,
+				activeDays: [],
 			},
 		});
 
@@ -93,7 +91,7 @@ describe("ReviewPrompt", () => {
 			.element(screen.getByRole("region", { name: "Review Redirector" }))
 			.not.toBeInTheDocument();
 
-		const stored = await browser.storage.sync.get(REVIEW_STATE_KEY);
-		expect(stored[REVIEW_STATE_KEY]).toEqual({ status: "dismissed" });
+		const stored = await browser.storage.sync.get("extport-review-state");
+		expect(stored["extport-review-state"]).toEqual({ status: "dismissed" });
 	});
 });

@@ -1,57 +1,14 @@
+import { useReviewPrompt } from "@extport/sdk/react";
 import { StarIcon, XIcon } from "lucide-react";
-import { useEffect, useState } from "react";
 
 import { Button } from "$lib/components/ui/button";
-import {
-	FEEDBACK_URL,
-	getReviewPromptMeta,
-	getStoreReviewUrl,
-	markReviewDismissed,
-	markReviewReviewed,
-	type ReviewPromptMeta,
-	snoozeReviewPrompt,
-} from "$lib/review";
+import { FEEDBACK_URL, reviewPrompt } from "$lib/review";
 
 export default function ReviewPrompt() {
-	const [meta, setMeta] = useState<ReviewPromptMeta | null>(null);
+	const { visible, canSnooze, reviewUrl } = useReviewPrompt(reviewPrompt);
 
-	useEffect(() => {
-		let cancelled = false;
-		void getReviewPromptMeta().then((result) => {
-			if (!cancelled) {
-				setMeta(result);
-			}
-		});
-		return () => {
-			cancelled = true;
-		};
-	}, []);
-
-	if (!meta?.visible) {
+	if (!visible || !reviewUrl) {
 		return null;
-	}
-
-	const reviewUrl = getStoreReviewUrl();
-
-	function handleRate() {
-		setMeta(null);
-		void markReviewReviewed().catch((error) => {
-			console.error("Failed to persist review state", error);
-		});
-	}
-
-	function handleSnooze() {
-		setMeta(null);
-		void snoozeReviewPrompt().catch((error) => {
-			console.error("Failed to snooze review prompt", error);
-		});
-	}
-
-	function handleDismiss() {
-		setMeta(null);
-		void markReviewDismissed().catch((error) => {
-			console.error("Failed to dismiss review prompt", error);
-		});
 	}
 
 	return (
@@ -76,7 +33,7 @@ export default function ReviewPrompt() {
 						href={reviewUrl}
 						target="_blank"
 						rel="noopener noreferrer"
-						onClick={handleRate}
+						onClick={() => void reviewPrompt.markReviewed()}
 					>
 						Leave a Review
 					</a>
@@ -86,15 +43,19 @@ export default function ReviewPrompt() {
 						Send Feedback
 					</a>
 				</Button>
-				{meta.canSnooze && (
-					<Button variant="ghost" size="sm" onClick={handleSnooze}>
+				{canSnooze && (
+					<Button
+						variant="ghost"
+						size="sm"
+						onClick={() => void reviewPrompt.snooze()}
+					>
 						Later
 					</Button>
 				)}
 				<Button
 					variant="ghost"
 					size="icon-sm"
-					onClick={handleDismiss}
+					onClick={() => void reviewPrompt.dismiss()}
 					aria-label="Dismiss review prompt"
 					title="Don't ask again"
 					className="absolute top-2 right-2 sm:static"

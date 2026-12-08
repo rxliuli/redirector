@@ -40,7 +40,7 @@
     "wxt": "^0.21.3"
   },
   "dependencies": {
-    "@extport/sdk": "^0.0.12",
+    "@extport/sdk": "^0.0.13",
     "@playwright/test": "^1.62.1",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
