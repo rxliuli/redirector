@@ -1227,3 +1227,334 @@ test('allow duplicate intentional redirects via history.pushState', async ({
 
   await page.close()
 })
+
+// Regression: duplicate events from a single navigation (onBeforeNavigate,
+// onBeforeRequest, onCommitted, onTabUpdated) must not inflate the loop
+// counter and falsely suppress a second intentional visit within 3s.
+test('repeat navigation to same URL within loop window still redirects', async ({
+  serviceWorker,
+  context,
+  testServer,
+}) => {
+  await serviceWorker.evaluate(async (testServerUrl) => {
+    await chrome.storage.sync.set({
+      rules: [
+        {
+          from: `${testServerUrl}/original`,
+          mode: 'regex',
+          to: `${testServerUrl}/redirected`,
+        },
+      ] satisfies MatchRule[],
+    })
+  }, testServer.url)
+
+  await context.pages()[0]!.waitForTimeout(500)
+
+  const page = await context.newPage()
+
+  await page
+    .goto(`${testServer.url}/original`, { timeout: 5000 })
+    .catch(() => {})
+  await page.waitForTimeout(400)
+  expect(page.url()).toBe(`${testServer.url}/redirected`)
+
+  // Navigate to the same matching URL again well within LOOP_WINDOW_MS (3000ms)
+  await page
+    .goto(`${testServer.url}/original`, { timeout: 5000 })
+    .catch(() => {})
+  await page.waitForTimeout(400)
+  expect(page.url()).toBe(`${testServer.url}/redirected`)
+
+  await page.close()
+})
+
+// Regression: hash-fragment navigations (#...) emit tabs.onUpdated with
+// changeInfo.url (not onBeforeNavigate / onHistoryStateUpdated) and must still
+// redirect without requiring a manual reload.
+test('hash-fragment navigation triggers redirect', async ({
+  serviceWorker,
+  context,
+  testServer,
+}) => {
+  await serviceWorker.evaluate(async (testServerUrl) => {
+    await chrome.storage.sync.set({
+      rules: [
+        {
+          from: `${testServerUrl}/site#redirect-me`,
+          mode: 'regex',
+          to: `${testServerUrl}/site/feed`,
+        },
+      ] satisfies MatchRule[],
+    })
+  }, testServer.url)
+
+  await context.pages()[0]!.waitForTimeout(500)
+
+  const page = await context.newPage()
+  await page.goto(`${testServer.url}/site`, { timeout: 5000 })
+  await page.evaluate(() => {
+    location.hash = '#redirect-me'
+  })
+  await expect
+    .poll(() => page.url(), { timeout: 5000 })
+    .toBe(`${testServer.url}/site/feed`)
+
+  await page.close()
+})
+
+// Regression: if tabs.update transiently rejects on the first navigation event
+// (e.g. "Tabs cannot be edited right now"), rolling back the dedupe/loop
+// records lets later fallback events (onCommitted / onTabUpdated) complete the
+// redirect instead of silently skipping it.
+test('recovers when initial tabs.update fails transiently', async ({
+  serviceWorker,
+  context,
+  testServer,
+}) => {
+  await serviceWorker.evaluate(async (testServerUrl) => {
+    await chrome.storage.sync.set({
+      rules: [
+        {
+          from: `${testServerUrl}/source-b`,
+          mode: 'regex',
+          to: `${testServerUrl}/target-b`,
+        },
+      ] satisfies MatchRule[],
+    })
+  }, testServer.url)
+
+  await serviceWorker.evaluate(() => {
+    const origUpdate = chrome.tabs.update
+    let failedOnce = false
+    ;(self as any).__pwTestOrigUpdate = origUpdate
+    chrome.tabs.update = function (
+      this: typeof chrome.tabs,
+      ...args: Parameters<typeof chrome.tabs.update>
+    ) {
+      if (!failedOnce) {
+        failedOnce = true
+        return Promise.reject(new Error('Tabs cannot be edited right now'))
+      }
+      return origUpdate.apply(this, args)
+    } as typeof chrome.tabs.update
+  })
+
+  try {
+    await context.pages()[0]!.waitForTimeout(500)
+
+    const page = await context.newPage()
+    await page
+      .goto(`${testServer.url}/source-b`, { timeout: 5000 })
+      .catch(() => {})
+    await expect
+      .poll(() => page.url(), { timeout: 5000 })
+      .toBe(`${testServer.url}/target-b`)
+
+    await page.close()
+  } finally {
+    await serviceWorker.evaluate(() => {
+      if ((self as any).__pwTestOrigUpdate) {
+        chrome.tabs.update = (self as any).__pwTestOrigUpdate
+        delete (self as any).__pwTestOrigUpdate
+      }
+    })
+  }
+})
+
+// Regression: clicking an in-page #hash anchor after navigate-to-original must
+// not clear tabSkippedUrls or bounce the user back to the redirected URL, and
+// reloading on that #hash URL must still stay on the original page.
+test('in-page hash navigation and reload stay on original after navigate-to-original', async ({
+  serviceWorker,
+  context,
+  testServer,
+}) => {
+  await serviceWorker.evaluate(async (testServerUrl) => {
+    await chrome.storage.sync.set({
+      rules: [
+        {
+          from: `${testServerUrl}/original(.*)`,
+          mode: 'regex',
+          to: `${testServerUrl}/redirected$1`,
+        },
+      ] satisfies MatchRule[],
+    })
+  }, testServer.url)
+
+  await context.pages()[0]!.waitForTimeout(500)
+
+  const page = await context.newPage()
+
+  await page
+    .goto(`${testServer.url}/original`, { timeout: 5000 })
+    .catch(() => {})
+  await expect
+    .poll(() => page.url(), { timeout: 5000 })
+    .toBe(`${testServer.url}/redirected`)
+
+  await serviceWorker.evaluate(async () => {
+    await (self as any).navigateToOriginal()
+  })
+  await expect
+    .poll(() => page.url(), { timeout: 5000 })
+    .toBe(`${testServer.url}/original`)
+
+  // Click in-page hash anchor — must stay on /original#section-1
+  await page.click('#hash-link')
+  await page.waitForTimeout(800)
+  expect(page.url()).toBe(`${testServer.url}/original#section-1`)
+
+  // Reloading on the hash URL must also stay on the original page
+  await page.reload({ timeout: 5000 }).catch(() => {})
+  await page.waitForTimeout(800)
+  expect(page.url()).toBe(`${testServer.url}/original#section-1`)
+
+  await page.close()
+})
+
+// Regression: clicking a Content-Disposition: attachment download link on a
+// skipped original page triggers pre-commit onBeforeNavigate/onBeforeRequest
+// without leaving the page; it must not clear tabSkippedUrls.
+test('attachment download and reload stay on original after navigate-to-original', async ({
+  serviceWorker,
+  context,
+  testServer,
+}) => {
+  await serviceWorker.evaluate(async (testServerUrl) => {
+    await chrome.storage.sync.set({
+      rules: [
+        {
+          from: `${testServerUrl}/original(.*)`,
+          mode: 'regex',
+          to: `${testServerUrl}/redirected$1`,
+        },
+      ] satisfies MatchRule[],
+    })
+  }, testServer.url)
+
+  await context.pages()[0]!.waitForTimeout(500)
+
+  const page = await context.newPage()
+
+  await page
+    .goto(`${testServer.url}/original`, { timeout: 5000 })
+    .catch(() => {})
+  await expect
+    .poll(() => page.url(), { timeout: 5000 })
+    .toBe(`${testServer.url}/redirected`)
+
+  await serviceWorker.evaluate(async () => {
+    await (self as any).navigateToOriginal()
+  })
+  await expect
+    .poll(() => page.url(), { timeout: 5000 })
+    .toBe(`${testServer.url}/original`)
+
+  // Trigger attachment download; page stays on /original and must not redirect
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.click('#download-link'),
+  ])
+  await download.cancel().catch(() => {})
+  await page.waitForTimeout(800)
+  expect(page.url()).toBe(`${testServer.url}/original`)
+
+  // Reload must also stay on /original
+  await page.reload({ timeout: 5000 }).catch(() => {})
+  await page.waitForTimeout(800)
+  expect(page.url()).toBe(`${testServer.url}/original`)
+
+  await page.close()
+})
+
+// Regression: during a sustained ~100ms tab drag window where tabs.update
+// asynchronously rejects with "Tabs cannot be edited right now", bounded
+// backoff retries must still finish the redirect without double-counting
+// reviewPrompt actions.
+test('recovers across sustained async tabs.update failure window without double-counting reviewPrompt', async ({
+  serviceWorker,
+  context,
+  testServer,
+}) => {
+  await serviceWorker.evaluate(async (testServerUrl) => {
+    await chrome.storage.local.remove(['extport-review-usage', 'review-usage'])
+    await chrome.storage.sync.set({
+      rules: [
+        {
+          from: `${testServerUrl}/source-b`,
+          mode: 'regex',
+          to: `${testServerUrl}/target-b`,
+        },
+      ] satisfies MatchRule[],
+    })
+  }, testServer.url)
+
+  await serviceWorker.evaluate(() => {
+    const origUpdate = chrome.tabs.update
+    let dragStartAt = 0
+    ;(self as any).__pwTestOrigUpdate = origUpdate
+    ;(self as any).__pwTestUpdateAttempts = 0
+    ;(self as any).__pwTestUpdateRejects = 0
+    chrome.tabs.update = function (
+      this: typeof chrome.tabs,
+      ...args: Parameters<typeof chrome.tabs.update>
+    ) {
+      ;(self as any).__pwTestUpdateAttempts++
+      const now = Date.now()
+      if (!dragStartAt) {
+        dragStartAt = now
+      }
+      if (now - dragStartAt < 160) {
+        ;(self as any).__pwTestUpdateRejects++
+        return new Promise((_resolve, reject) => {
+          setTimeout(() => {
+            reject(
+              new Error(
+                'Tabs cannot be edited right now (user may be dragging a tab)',
+              ),
+            )
+          }, 25)
+        })
+      }
+      return origUpdate.apply(this, args)
+    } as typeof chrome.tabs.update
+  })
+
+  try {
+    await context.pages()[0]!.waitForTimeout(500)
+
+    const page = await context.newPage()
+    await page
+      .goto(`${testServer.url}/source-b`, { timeout: 5000 })
+      .catch(() => {})
+    await expect
+      .poll(() => page.url(), { timeout: 5000 })
+      .toBe(`${testServer.url}/target-b`)
+
+    await page.waitForTimeout(300)
+    const stats = await serviceWorker.evaluate(async () => {
+      const stored = await chrome.storage.local.get('extport-review-usage')
+      return {
+        attempts: (self as any).__pwTestUpdateAttempts as number,
+        rejects: (self as any).__pwTestUpdateRejects as number,
+        actions:
+          (stored['extport-review-usage'] as { actions?: number } | undefined)
+            ?.actions ?? 0,
+      }
+    })
+    expect(stats.rejects).toBeGreaterThanOrEqual(2)
+    expect(stats.attempts).toBeGreaterThan(stats.rejects)
+    expect(stats.actions).toBe(1)
+
+    await page.close()
+  } finally {
+    await serviceWorker.evaluate(() => {
+      if ((self as any).__pwTestOrigUpdate) {
+        chrome.tabs.update = (self as any).__pwTestOrigUpdate
+        delete (self as any).__pwTestOrigUpdate
+      }
+      delete (self as any).__pwTestUpdateAttempts
+      delete (self as any).__pwTestUpdateRejects
+    })
+  }
+})

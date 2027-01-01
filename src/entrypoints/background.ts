@@ -14,6 +14,8 @@ import {
 
 export default defineBackground(() => {
   let activeStorageMode: RulesStorageMode = 'sync'
+  let rulesLoaded = false
+  let rulesLoadingPromise: Promise<boolean> | undefined
 
   async function reloadRulesFromActiveMode() {
     store.rules = await readRulesFromMode(activeStorageMode)
@@ -23,19 +25,44 @@ export default defineBackground(() => {
   // right after the script evaluates — before this async load resolves,
   // store.rules is still empty. Rule evaluation must await this promise or
   // cold-start navigations are checked against zero rules. See issue #39.
-  const rulesReady = readRulesStorageMode().then(async (mode) => {
-    activeStorageMode = mode
-    await reloadRulesFromActiveMode()
-  })
+  // Re-tries on subsequent events if a transient storage error occurs, rather
+  // than sticking on a permanently rejected promise for the worker's lifetime.
+  function ensureRulesReady(): Promise<boolean> {
+    if (rulesLoaded) {
+      return Promise.resolve(true)
+    }
+    if (!rulesLoadingPromise) {
+      rulesLoadingPromise = readRulesStorageMode()
+        .then(async (mode) => {
+          activeStorageMode = mode
+          await reloadRulesFromActiveMode()
+          rulesLoaded = true
+          return true
+        })
+        .catch((error) => {
+          console.error('Failed to load rules from storage', error)
+          return false
+        })
+        .finally(() => {
+          rulesLoadingPromise = undefined
+        })
+    }
+    return rulesLoadingPromise
+  }
 
-  void rulesReady.then(() => migrateRulesStorage())
+  void ensureRulesReady().then((ready) => {
+    if (ready) {
+      return migrateRulesStorage()
+    }
+  })
 
   // A URL passed on the command line (open -a / xdg-open with the browser
   // not yet running) can finish loading before this script even evaluates —
   // those navigation events are lost entirely — so once rules are loaded,
   // sweep the already-open tabs and redirect any that match.
   const sweepOpenTabs = () => {
-    void rulesReady.then(async () => {
+    void ensureRulesReady().then(async (ready) => {
+      if (!ready) return
       const tabs = await browser.tabs.query({})
       for (const tab of tabs) {
         if (tab.id === undefined || !tab.url) continue
@@ -63,12 +90,14 @@ export default defineBackground(() => {
   })
 
   browser.storage.onChanged.addListener(async (changes, areaName) => {
+    await ensureRulesReady()
     if (areaName === 'local' && changes[RULES_STORAGE_MODE_KEY]) {
       const nextMode = changes[RULES_STORAGE_MODE_KEY].newValue as
         | RulesStorageMode
         | undefined
       activeStorageMode = nextMode === 'local' ? 'local' : 'sync'
       await reloadRulesFromActiveMode()
+      rulesLoaded = true
       return
     }
     if (areaName === activeStorageMode && changes[RULES_KEY]) {
@@ -85,6 +114,23 @@ export default defineBackground(() => {
   // Track which tab+URL combos should skip redirection
   const tabSkippedUrls = new Map<number, string>()
 
+  function stripHash(url: string): string {
+    const hashIndex = url.indexOf('#')
+    return hashIndex === -1 ? url : url.slice(0, hashIndex)
+  }
+
+  // Only events that prove the main frame actually committed a different
+  // document URL may clear `tabSkippedUrls`. Pre-commit events
+  // (onBeforeNavigate / onBeforeRequest) fire for downloads
+  // (Content-Disposition: attachment) and aborted navigations that never leave
+  // the current page; passive polls (onCompletedCheck / startupSweep) can read
+  // the stale pre-commit URL while navigateToOriginal is in flight.
+  const COMMITTED_NAV_SOURCES = new Set([
+    'onCommitted',
+    'onHistoryStateUpdated',
+    'onTabUpdated',
+  ])
+
   // Detect cross-call redirect loops where the extension redirects A→B but the
   // server 302s B back to A, causing handleRedirect to fire on A again.
   // checkRuleChain only catches loops within a single getRedirectUrl call, so
@@ -96,36 +142,186 @@ export default defineBackground(() => {
     { count: number; timestamp: number }
   >()
 
-  function isLoopingRedirect(tabId: number, url: string): boolean {
+  function recordLoopHit(
+    tabId: number,
+    url: string,
+    now: number,
+  ): { looping: boolean; key: string; prevCount: number } {
     const key = `${tabId}|${url}`
     const entry = redirectCounters.get(key)
-    const now = Date.now()
     if (!entry || now - entry.timestamp > LOOP_WINDOW_MS) {
       redirectCounters.set(key, { count: 1, timestamp: now })
-      return false
+      return { looping: false, key, prevCount: 0 }
     }
+    // Once suppressed, do not refresh `timestamp` — otherwise repeated user
+    // reloads within LOOP_WINDOW_MS extend the suppression window indefinitely.
+    if (entry.count >= LOOP_THRESHOLD) {
+      return { looping: true, key, prevCount: entry.count }
+    }
+    const prevCount = entry.count
     entry.count++
     entry.timestamp = now
-    return entry.count >= LOOP_THRESHOLD
+    return { looping: entry.count >= LOOP_THRESHOLD, key, prevCount }
   }
 
   // Detect duplicate redirects caused by handling multiple event types for the
   // same URL. This prevents an external app from being opened multiple times
+  // and keeps duplicate events from the same navigation from inflating the
+  // redirect-loop counter.
   const recentRedirects = new Map<string, number>()
+  // Track redirects whose tabs.update (or retry backoff) is currently in
+  // flight, so overlapping events don't spawn parallel retries or double-count.
+  const inFlightRedirects = new Set<string>()
+  const TABS_UPDATE_RETRY_DELAYS_MS = [40, 80, 120, 160]
 
-  function isDuplicateRedirect(tabId: number, url: string, redirectUrl: string): boolean {
-    const now = Date.now()
+  function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms))
+  }
+
+  function isDuplicateRedirect(
+    tabId: number,
+    url: string,
+    redirectUrl: string,
+    now: number,
+  ): { duplicate: boolean; key: string } {
     recentRedirects.forEach((entry, oldKey) => {
       if (now - entry > DEDUPE_WINDOW_MS) {
         recentRedirects.delete(oldKey)
       }
     })
     const key = `${tabId}|${url}|${redirectUrl}`
-    if (recentRedirects.has(key)) {
-      return true
+    if (inFlightRedirects.has(key) || recentRedirects.has(key)) {
+      return { duplicate: true, key }
     }
     recentRedirects.set(key, now)
-    return false
+    return { duplicate: false, key }
+  }
+
+  function clearRecentRedirectsFor(tabId: number, url: string) {
+    const prefix = `${tabId}|${url}|`
+    for (const key of recentRedirects.keys()) {
+      if (key.startsWith(prefix)) {
+        recentRedirects.delete(key)
+      }
+    }
+  }
+
+  function rollbackRedirectTracking(
+    dedupeKey: string,
+    loopKey: string,
+    prevCount: number,
+    timestamp: number,
+  ) {
+    if (recentRedirects.get(dedupeKey) === timestamp) {
+      recentRedirects.delete(dedupeKey)
+    }
+    const entry = redirectCounters.get(loopKey)
+    if (entry && entry.timestamp === timestamp) {
+      if (prevCount === 0) {
+        redirectCounters.delete(loopKey)
+      } else {
+        entry.count = prevCount
+      }
+    }
+  }
+
+  async function applyRedirectWithRetry(params: {
+    tabId: number
+    url: string
+    redirectUrl: string
+    isMainFrame: boolean
+    source?: string
+    dedupeKey: string
+    loopKey: string
+    prevCount: number
+    timestamp: number
+  }) {
+    const {
+      tabId,
+      url,
+      redirectUrl,
+      isMainFrame,
+      source,
+      dedupeKey,
+      loopKey,
+      prevCount,
+      timestamp,
+    } = params
+
+    const recordSuccess = () => {
+      recentRedirects.set(dedupeKey, Date.now())
+      tabOriginalUrls.set(tabId, url)
+      if (isMainFrame) {
+        const skippedUrl = tabSkippedUrls.get(tabId)
+        if (skippedUrl && stripHash(skippedUrl) !== stripHash(url)) {
+          tabSkippedUrls.delete(tabId)
+        }
+      }
+      void reviewPrompt.recordAction()
+    }
+
+    inFlightRedirects.add(dedupeKey)
+    try {
+      // First attempt runs synchronously before any await so callers/tests that
+      // observe tabs.update immediately (or stub it returning undefined) see it
+      // on the triggering tick.
+      try {
+        await browser.tabs.update(tabId, { url: redirectUrl })
+        recordSuccess()
+        return
+      } catch (error) {
+        console.warn(
+          `[handleRedirect] tabs.update failed (tab=${tabId}, from=${url}, to=${redirectUrl}, source=${source}):`,
+          error,
+        )
+      }
+
+      // Bounded short-backoff retries for transient Chrome tab-edit failures
+      // such as "Tabs cannot be edited right now (user may be dragging a tab)"
+      // that persist across an ~80-300ms async drag window.
+      for (const delayMs of TABS_UPDATE_RETRY_DELAYS_MS) {
+        await sleep(delayMs)
+        const tab = await browser.tabs.get(tabId).catch(() => undefined)
+        if (!tab) {
+          rollbackRedirectTracking(dedupeKey, loopKey, prevCount, timestamp)
+          return
+        }
+        if (isMainFrame) {
+          const skippedUrl = tabSkippedUrls.get(tabId)
+          if (skippedUrl && stripHash(skippedUrl) === stripHash(url)) {
+            rollbackRedirectTracking(dedupeKey, loopKey, prevCount, timestamp)
+            return
+          }
+        }
+        // Abort if the user already started navigating (or finished navigating)
+        // somewhere else, or if the tab already landed on the target.
+        if (tab.pendingUrl && tab.pendingUrl !== url) {
+          rollbackRedirectTracking(dedupeKey, loopKey, prevCount, timestamp)
+          return
+        }
+        if (tab.url !== url && tab.pendingUrl !== url) {
+          if (tab.status === 'complete') {
+            rollbackRedirectTracking(dedupeKey, loopKey, prevCount, timestamp)
+            return
+          }
+          continue
+        }
+        try {
+          await browser.tabs.update(tabId, { url: redirectUrl })
+          recordSuccess()
+          return
+        } catch (error) {
+          console.warn(
+            `[handleRedirect] tabs.update retry failed (tab=${tabId}, from=${url}, to=${redirectUrl}, source=${source}):`,
+            error,
+          )
+        }
+      }
+
+      rollbackRedirectTracking(dedupeKey, loopKey, prevCount, timestamp)
+    } finally {
+      inFlightRedirects.delete(dedupeKey)
+    }
   }
 
   function handleRedirect(
@@ -144,14 +340,15 @@ export default defineBackground(() => {
     const isMainFrame = details.frameId === undefined || details.frameId === 0
     if (isMainFrame) {
       const skippedUrl = tabSkippedUrls.get(details.tabId)
-      if (skippedUrl === details.url) {
+      if (skippedUrl && stripHash(skippedUrl) === stripHash(details.url)) {
         console.log(
           `[handleRedirect] skip (tab=${details.tabId}, url=${details.url}, source=${source})`,
         )
         return {}
       }
-      // URL changed, clear the skip record
-      if (skippedUrl) {
+      // Only clear the skip record when a committed navigation actually moved
+      // the tab to a different document URL.
+      if (skippedUrl && source && COMMITTED_NAV_SOURCES.has(source)) {
         console.log(
           `[handleRedirect] clear skip (tab=${details.tabId}, skipped=${skippedUrl}, newUrl=${details.url}, source=${source})`,
         )
@@ -162,25 +359,39 @@ export default defineBackground(() => {
     if (!redirectUrl) {
       return {}
     }
-    if (isLoopingRedirect(details.tabId, details.url)) {
-      console.warn(
-        `[handleRedirect] redirect-loop detected (tab=${details.tabId}, url=${details.url}, source=${source}) — suppressing redirect to ${redirectUrl}`,
+    const now = Date.now()
+    // Deduplicate same-navigation events before counting toward loop detection,
+    // otherwise onBeforeNavigate + onBeforeRequest + onCommitted on a single
+    // navigation inflate the loop counter and falsely suppress subsequent hits.
+    const dedupe = isDuplicateRedirect(details.tabId, details.url, redirectUrl, now)
+    if (dedupe.duplicate) {
+      console.log(
+        `[handleRedirect] duplicate redirect detected (tab=${details.tabId}, url=${details.url}, source=${source}) — suppressing redirect to ${redirectUrl}`,
       )
       return {}
     }
-    if (isDuplicateRedirect(details.tabId, details.url, redirectUrl)) {
-      console.log(
-        `[handleRedirect] duplicate redirect detected (tab=${details.tabId}, url=${details.url}, source=${source}) — suppressing redirect to ${redirectUrl}`,
+    const loop = recordLoopHit(details.tabId, details.url, now)
+    if (loop.looping) {
+      recentRedirects.delete(dedupe.key)
+      console.warn(
+        `[handleRedirect] redirect-loop detected (tab=${details.tabId}, url=${details.url}, source=${source}) — suppressing redirect to ${redirectUrl}`,
       )
       return {}
     }
     console.log(
       `[handleRedirect] redirect (tab=${details.tabId}, from=${details.url}, to=${redirectUrl}, source=${source})`,
     )
-    // Save original URL before redirecting
-    tabOriginalUrls.set(details.tabId, details.url)
-    browser.tabs.update(details.tabId, { url: redirectUrl })
-    void reviewPrompt.recordAction()
+    void applyRedirectWithRetry({
+      tabId: details.tabId,
+      url: details.url,
+      redirectUrl,
+      isMainFrame,
+      source,
+      dedupeKey: dedupe.key,
+      loopKey: loop.key,
+      prevCount: loop.prevCount,
+      timestamp: now,
+    })
     return { redirectUrl }
   }
 
@@ -192,7 +403,7 @@ export default defineBackground(() => {
     // Confirmation bookkeeping must stay synchronous with the event —
     // onBeforeRequest checks it right after this listener fires.
     confirmedNavigations.add(key)
-    await rulesReady
+    if (!rulesLoaded && !(await ensureRulesReady())) return
     handleRedirect(details, 'onBeforeNavigate')
   })
   if (!import.meta.env.SAFARI) {
@@ -208,6 +419,10 @@ export default defineBackground(() => {
         }
         const key = `${details.tabId}|${details.redirectUrl}`
         confirmedNavigations.add(key)
+        // A server-side 302 back to a previously redirected URL is a new hop
+        // (not a duplicate event from the same navigation); clear the short
+        // dedupe entry so the redirect-loop detector can count it accurately.
+        clearRecentRedirectsFor(details.tabId, details.redirectUrl)
       },
       { urls: ['<all_urls>'], types: ['main_frame'] },
     )
@@ -225,7 +440,7 @@ export default defineBackground(() => {
         // already see this request as confirmed or the chain breaks.
         confirmedRequestIds.add(details.requestId)
         void (async () => {
-          await rulesReady
+          if (!rulesLoaded && !(await ensureRulesReady())) return
           const result = handleRedirect(details, 'onBeforeRequest')
           if (result.redirectUrl) {
             confirmedRequestIds.delete(details.requestId)
@@ -248,19 +463,23 @@ export default defineBackground(() => {
     // Checking tabs.get rather than details.url keeps prefetches that never
     // became tab content untouched (issue #19).
     const COMPLETED_CHECK_ROUNDTRIPS = 300
+    const STALE_COMPLETE_POLL_LIMIT = 20
     browser.webRequest.onCompleted.addListener(
       (details) => {
         confirmedRequestIds.delete(details.requestId)
         if (details.tabId === -1) return
         void (async () => {
-          await rulesReady
+          if (!rulesLoaded && !(await ensureRulesReady())) return
           let lastUrl: string | undefined
+          let staleCompletePolls = 0
           for (let i = 0; i < COMPLETED_CHECK_ROUNDTRIPS; i++) {
             const tab = await browser.tabs
               .get(details.tabId)
               .catch(() => undefined)
             if (!tab) return
-            if (tab.url && tab.url !== lastUrl) {
+            const isStalePreCommit =
+              !!tab.pendingUrl && tab.pendingUrl !== tab.url
+            if (!isStalePreCommit && tab.url && tab.url !== lastUrl) {
               lastUrl = tab.url
               const { redirectUrl } = handleRedirect(
                 { tabId: details.tabId, url: tab.url, frameId: 0 },
@@ -268,7 +487,13 @@ export default defineBackground(() => {
               )
               if (redirectUrl) return
             }
-            if (tab.url && tab.status === 'complete') return
+            if (tab.url && tab.status === 'complete' && !tab.pendingUrl) {
+              if (tab.url === details.url) return
+              staleCompletePolls++
+              if (staleCompletePolls >= STALE_COMPLETE_POLL_LIMIT) return
+            } else {
+              staleCompletePolls = 0
+            }
           }
         })()
       },
@@ -281,7 +506,7 @@ export default defineBackground(() => {
     // TODO: https://developer.apple.com/documentation/safariservices/assessing-your-safari-web-extension-s-browser-compatibility#:~:text=onHistoryStateUpdated
     browser.webNavigation.onHistoryStateUpdated.addListener(async (details) => {
       if (details.frameId !== 0) return
-      await rulesReady
+      if (!rulesLoaded && !(await ensureRulesReady())) return
       handleRedirect(details, 'onHistoryStateUpdated')
     })
     // URLs opened from outside the browser (command line, another app) get
@@ -293,18 +518,34 @@ export default defineBackground(() => {
     // the matching URL, so this stays a no-op for them.
     browser.webNavigation.onCommitted.addListener(async (details) => {
       if (details.frameId !== 0) return
-      await rulesReady
+      if (!rulesLoaded && !(await ensureRulesReady())) return
       handleRedirect(details, 'onCommitted')
     })
+    // Independent fallback via the Tabs event router (separate from
+    // webNavigation/webRequest). Filtering on changeInfo.url scopes this
+    // strictly to real main-frame URL changes (ignoring prefetches, iframes,
+    // and title/status churn) and also covers hash-fragment navigations (#...).
+    browser.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
+      if (!changeInfo.url) return
+      if (!rulesLoaded && !(await ensureRulesReady())) return
+      handleRedirect(
+        {
+          tabId,
+          url: changeInfo.url,
+          frameId: 0,
+        },
+        'onTabUpdated',
+      )
+    })
   } else {
-    browser.tabs.onUpdated.addListener(async (tabId, _changeInfo, tab) => {
-      await rulesReady
+    browser.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+      if (!rulesLoaded && !(await ensureRulesReady())) return
       handleRedirect(
         {
           tabId,
           url: tab.url,
         },
-        'onTabUpdated',
+        changeInfo.url ? 'onTabUpdated' : 'onTabUpdatedStatus',
       )
     })
   }
@@ -352,6 +593,16 @@ export default defineBackground(() => {
     for (const key of redirectCounters.keys()) {
       if (key.startsWith(prefix)) {
         redirectCounters.delete(key)
+      }
+    }
+    for (const key of recentRedirects.keys()) {
+      if (key.startsWith(prefix)) {
+        recentRedirects.delete(key)
+      }
+    }
+    for (const key of inFlightRedirects) {
+      if (key.startsWith(prefix)) {
+        inFlightRedirects.delete(key)
       }
     }
   })

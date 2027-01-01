@@ -208,11 +208,20 @@ export function createTestServer(port = 3456) {
         <head><title>Original Page</title></head>
         <body>
           <h1>Original Page (before redirect)</h1>
+          <a id="hash-link" href="#section-1">Jump to section 1</a>
+          <a id="download-link" href="/download.txt">Download file</a>
+          <h2 id="section-1">Section 1</h2>
           <iframe src="/iframe-a" width="100" height="100"></iframe>
           <iframe src="/iframe-b" width="100" height="100"></iframe>
         </body>
       </html>
     `)
+  })
+
+  app.get('/download.txt', (c) => {
+    c.header('Content-Disposition', 'attachment; filename="download.txt"')
+    c.header('Content-Type', 'text/plain')
+    return c.body('sample attachment content')
   })
 
   app.get('/iframe-a', (c) => {
