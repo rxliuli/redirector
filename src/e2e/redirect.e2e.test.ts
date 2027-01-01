@@ -1227,3 +1227,136 @@ test('allow duplicate intentional redirects via history.pushState', async ({
 
   await page.close()
 })
+
+// Regression: duplicate events from a single navigation (onBeforeNavigate,
+// onBeforeRequest, onCommitted, onTabUpdated) must not inflate the loop
+// counter and falsely suppress a second intentional visit within 3s.
+test('repeat navigation to same URL within loop window still redirects', async ({
+  serviceWorker,
+  context,
+  testServer,
+}) => {
+  await serviceWorker.evaluate(async (testServerUrl) => {
+    await chrome.storage.sync.set({
+      rules: [
+        {
+          from: `${testServerUrl}/original`,
+          mode: 'regex',
+          to: `${testServerUrl}/redirected`,
+        },
+      ] satisfies MatchRule[],
+    })
+  }, testServer.url)
+
+  await context.pages()[0]!.waitForTimeout(500)
+
+  const page = await context.newPage()
+
+  await page
+    .goto(`${testServer.url}/original`, { timeout: 5000 })
+    .catch(() => {})
+  await page.waitForTimeout(400)
+  expect(page.url()).toBe(`${testServer.url}/redirected`)
+
+  // Navigate to the same matching URL again well within LOOP_WINDOW_MS (3000ms)
+  await page
+    .goto(`${testServer.url}/original`, { timeout: 5000 })
+    .catch(() => {})
+  await page.waitForTimeout(400)
+  expect(page.url()).toBe(`${testServer.url}/redirected`)
+
+  await page.close()
+})
+
+// Regression: hash-fragment navigations (#...) emit tabs.onUpdated with
+// changeInfo.url (not onBeforeNavigate / onHistoryStateUpdated) and must still
+// redirect without requiring a manual reload.
+test('hash-fragment navigation triggers redirect', async ({
+  serviceWorker,
+  context,
+  testServer,
+}) => {
+  await serviceWorker.evaluate(async (testServerUrl) => {
+    await chrome.storage.sync.set({
+      rules: [
+        {
+          from: `${testServerUrl}/site#redirect-me`,
+          mode: 'regex',
+          to: `${testServerUrl}/site/feed`,
+        },
+      ] satisfies MatchRule[],
+    })
+  }, testServer.url)
+
+  await context.pages()[0]!.waitForTimeout(500)
+
+  const page = await context.newPage()
+  await page.goto(`${testServer.url}/site`, { timeout: 5000 })
+  await page.evaluate(() => {
+    location.hash = '#redirect-me'
+  })
+  await expect
+    .poll(() => page.url(), { timeout: 5000 })
+    .toBe(`${testServer.url}/site/feed`)
+
+  await page.close()
+})
+
+// Regression: if tabs.update transiently rejects on the first navigation event
+// (e.g. "Tabs cannot be edited right now"), rolling back the dedupe/loop
+// records lets later fallback events (onCommitted / onTabUpdated) complete the
+// redirect instead of silently skipping it.
+test('recovers when initial tabs.update fails transiently', async ({
+  serviceWorker,
+  context,
+  testServer,
+}) => {
+  await serviceWorker.evaluate(async (testServerUrl) => {
+    await chrome.storage.sync.set({
+      rules: [
+        {
+          from: `${testServerUrl}/source-b`,
+          mode: 'regex',
+          to: `${testServerUrl}/target-b`,
+        },
+      ] satisfies MatchRule[],
+    })
+  }, testServer.url)
+
+  await serviceWorker.evaluate(() => {
+    const origUpdate = chrome.tabs.update
+    let failedOnce = false
+    ;(self as any).__pwTestOrigUpdate = origUpdate
+    chrome.tabs.update = function (
+      this: typeof chrome.tabs,
+      ...args: Parameters<typeof chrome.tabs.update>
+    ) {
+      if (!failedOnce) {
+        failedOnce = true
+        return Promise.reject(new Error('Tabs cannot be edited right now'))
+      }
+      return origUpdate.apply(this, args)
+    } as typeof chrome.tabs.update
+  })
+
+  try {
+    await context.pages()[0]!.waitForTimeout(500)
+
+    const page = await context.newPage()
+    await page
+      .goto(`${testServer.url}/source-b`, { timeout: 5000 })
+      .catch(() => {})
+    await expect
+      .poll(() => page.url(), { timeout: 5000 })
+      .toBe(`${testServer.url}/target-b`)
+
+    await page.close()
+  } finally {
+    await serviceWorker.evaluate(() => {
+      if ((self as any).__pwTestOrigUpdate) {
+        chrome.tabs.update = (self as any).__pwTestOrigUpdate
+        delete (self as any).__pwTestOrigUpdate
+      }
+    })
+  }
+})
